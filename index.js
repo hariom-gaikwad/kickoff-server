@@ -10,6 +10,7 @@ const bcrypt     = require("bcrypt");
 const jwt        = require("jsonwebtoken");
 const crypto     = require("crypto");
 const { Resend } = require("resend");
+const Razorpay   = require("razorpay");
 
 const app = express();
 app.use(cors({ 
@@ -26,6 +27,11 @@ cloudinary.config({
   cloud_name: process.env.CLOUD_NAME?.trim(),
   api_key:    process.env.API_KEY?.trim(),
   api_secret: process.env.API_SECRET?.trim()
+});
+
+const razorpay = new Razorpay({
+  key_id:     process.env.RAZORPAY_KEY_ID || "rzp_test_SbRoyzz9sT1pWZ",
+  key_secret: process.env.RAZORPAY_KEY_SECRET || "fJLBg5eU1W5i3OYkUgowESva",
 });
 
 const storage = multer.memoryStorage();
@@ -599,25 +605,123 @@ app.get("/offers", async (req, res) => {
 });
 
 /* ═══════════════════════════════════
-   📍 DELIVERY / PIN
+   💳 RAZORPAY PAYMENT
    ═══════════════════════════════════ */
-const pinData = {
-  "411001": { city: "Pune", state: "Maharashtra" }, "422001": { city: "Nashik", state: "Maharashtra" },
-  "400001": { city: "Mumbai", state: "Maharashtra" }, "110001": { city: "Delhi", state: "Delhi" },
-  "560001": { city: "Bengaluru", state: "Karnataka" }, "600001": { city: "Chennai", state: "Tamil Nadu" },
-  "500001": { city: "Hyderabad", state: "Telangana" }, "700001": { city: "Kolkata", state: "West Bengal" },
-  "380001": { city: "Ahmedabad", state: "Gujarat" }, "302001": { city: "Jaipur", state: "Rajasthan" },
-  "226001": { city: "Lucknow", state: "Uttar Pradesh" }, "800001": { city: "Patna", state: "Bihar" },
+app.post("/payment/create-order", async (req, res) => {
+  try {
+    const { amount, receipt } = req.body;
+    if (!amount || amount <= 0) {
+      return res.status(400).json({ success: false, error: "Invalid amount" });
+    }
+
+    const options = {
+      amount: Math.round(Number(amount) * 100), // in paise
+      currency: "INR",
+      receipt: receipt || `rcpt_${Date.now()}`,
+    };
+
+    const order = await razorpay.orders.create(options);
+    res.json({
+      success: true,
+      orderId: order.id,
+      amount: order.amount,
+      currency: order.currency,
+    });
+  } catch (err) {
+    console.error("Razorpay order creation failed:", err);
+    res.status(500).json({ success: false, error: err.message || "Failed to create payment order" });
+  }
+});
+
+app.post("/payment/verify", (req, res) => {
+  try {
+    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
+    if (!razorpay_order_id || !razorpay_payment_id || !razorpay_signature) {
+      return res.status(400).json({ success: false, error: "Missing verification parameters" });
+    }
+
+    const keySecret = process.env.RAZORPAY_KEY_SECRET || "fJLBg5eU1W5i3OYkUgowESva";
+    const body = razorpay_order_id + "|" + razorpay_payment_id;
+    const expectedSignature = crypto
+      .createHmac("sha256", keySecret)
+      .update(body.toString())
+      .digest("hex");
+
+    if (expectedSignature === razorpay_signature) {
+      res.json({ success: true, message: "Payment verified successfully ✅" });
+    } else {
+      res.status(400).json({ success: false, error: "Invalid payment signature" });
+    }
+  } catch (err) {
+    console.error("Payment verification error:", err);
+    res.status(500).json({ success: false, error: "Internal verification error" });
+  }
+});
+
+/* ═══════════════════════════════════
+   📍 DELIVERY / PIN (PAN-INDIA)
+   ═══════════════════════════════════ */
+const regionMap = {
+  "1": { state: "Delhi NCR", city: "Delhi / Gurgaon / Noida" },
+  "2": { state: "Uttar Pradesh", city: "Lucknow / Kanpur / Agra" },
+  "3": { state: "Rajasthan / Gujarat", city: "Jaipur / Ahmedabad" },
+  "4": { state: "Maharashtra", city: "Mumbai / Pune / Nagpur" },
+  "5": { state: "Karnataka / Andhra / Telangana", city: "Bengaluru / Hyderabad" },
+  "6": { state: "Tamil Nadu / Kerala", city: "Chennai / Kochi" },
+  "7": { state: "West Bengal / East", city: "Kolkata / Bhubaneswar" },
+  "8": { state: "Bihar / Jharkhand", city: "Patna / Ranchi" },
 };
 
-app.get("/delivery/:pincode", (req, res) => {
+app.get("/delivery/:pincode", async (req, res) => {
   const { pincode } = req.params;
-  if (!/^\d{6}$/.test(pincode)) return res.status(400).json({ error: "Enter a valid 6-digit PIN code" });
-  const location = pinData[pincode];
-  if (!location) return res.status(404).json({ error: "Sorry, we don't deliver to this PIN code yet" });
-  const d = new Date(); d.setDate(d.getDate() + 3);
+  if (!/^\d{6}$/.test(pincode)) {
+    return res.status(400).json({ error: "Enter a valid 6-digit PIN code" });
+  }
+
+  let city = "";
+  let state = "";
+
+  // 1. Try Indian Postal Pincode API with timeout
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 2000);
+    const apiRes = await fetch(`https://api.postalpincode.in/pincode/${pincode}`, { signal: controller.signal });
+    clearTimeout(timeout);
+
+    if (apiRes.ok) {
+      const data = await apiRes.json();
+      if (Array.isArray(data) && data[0]?.Status === "Success" && data[0]?.PostOffice?.length > 0) {
+        const po = data[0].PostOffice[0];
+        city = po.District || po.Division || po.Block || po.Name;
+        state = po.State;
+      }
+    }
+  } catch (err) {
+    // API timeout/network failure — fallback to region map
+  }
+
+  // 2. Fallback to regional prefix lookup if API didn't return
+  if (!city || !state) {
+    const firstDigit = pincode.charAt(0);
+    const region = regionMap[firstDigit] || { state: "India", city: "India Delivery Zone" };
+    city = region.city;
+    state = region.state;
+  }
+
+  const d = new Date();
+  d.setDate(d.getDate() + 4); // Standard 4-day delivery
   const formatted = d.toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short" });
-  res.json({ pincode, city: location.city, state: location.state, deliveryDate: formatted, cod: true, freeDelivery: true, seller: "NKRFASHIONS", sellerRating: "3.9" });
+
+  res.json({
+    pincode,
+    city,
+    state,
+    deliveryDate: formatted,
+    cod: true,
+    freeDelivery: true,
+    seller: "KICKOFF Official Store",
+    sellerRating: "4.8"
+  });
 });
 
 app.listen(process.env.PORT || 5000, () =>
